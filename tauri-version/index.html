@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M7 2h13l6 6v22H7z' fill='%23d92d20'/%3E%3Cpath d='M20 2v6h6z' fill='%23fff' fill-opacity='.5'/%3E%3Cpath d='M11 15h11v2H11zm0 5h11v2H11z' fill='%23fff'/%3E%3C/svg%3E" />
+    <title>Lecteur PDF</title>
+  </head>
+  <body>
+    <header id="toolbar">
+      <button id="sidebarToggle" type="button" title="Miniatures" aria-label="Afficher les miniatures" aria-pressed="false">☰</button>
+      <button id="openButton" type="button" title="Ouvrir un PDF (Ctrl+O)">Ouvrir</button>
+      <input id="fileInput" type="file" accept="application/pdf,.pdf" hidden />
+
+      <fieldset id="docControls" disabled>
+        <div class="group">
+          <button id="prevPage" type="button" title="Page précédente" aria-label="Page précédente">‹</button>
+          <input id="pageNumber" type="number" min="1" value="1" aria-label="Numéro de page" />
+          <span id="pageCount">/ 0</span>
+          <button id="nextPage" type="button" title="Page suivante" aria-label="Page suivante">›</button>
+        </div>
+
+        <div class="group">
+          <button id="zoomOut" type="button" title="Zoom arrière (Ctrl+-)" aria-label="Zoom arrière">−</button>
+          <select id="zoomSelect" aria-label="Zoom">
+            <option value="auto">Automatique</option>
+            <option value="page-width">Largeur de page</option>
+            <option value="page-fit">Page entière</option>
+            <option value="0.5">50 %</option>
+            <option value="0.75">75 %</option>
+            <option value="1">100 %</option>
+            <option value="1.25">125 %</option>
+            <option value="1.5">150 %</option>
+            <option value="2">200 %</option>
+            <option value="3">300 %</option>
+            <option value="4">400 %</option>
+            <option id="zoomCustom" value="custom" hidden disabled></option>
+          </select>
+          <button id="zoomIn" type="button" title="Zoom avant (Ctrl++)" aria-label="Zoom avant">+</button>
+          <button id="rotate" type="button" title="Pivoter de 90°" aria-label="Pivoter de 90°">⟳</button>
+        </div>
+
+        <div class="group search">
+          <input id="findInput" type="search" placeholder="Rechercher…" title="Rechercher (Ctrl+F)" aria-label="Rechercher dans le document" />
+          <span id="findCount" aria-live="polite"></span>
+          <button id="findPrev" type="button" title="Résultat précédent (Maj+Entrée)" aria-label="Résultat précédent">↑</button>
+          <button id="findNext" type="button" title="Résultat suivant (Entrée)" aria-label="Résultat suivant">↓</button>
+        </div>
+      </fieldset>
+    </header>
+
+    <div id="workspace">
+      <aside id="sidebar" hidden aria-label="Miniatures"></aside>
+      <main id="main">
+        <div id="viewerContainer" tabindex="0">
+          <div id="viewer" class="pdfViewer"></div>
+        </div>
+        <div id="emptyState">
+          <p><strong>Aucun document ouvert</strong></p>
+          <p>Glissez un fichier PDF ici, ou cliquez sur « Ouvrir ».</p>
+        </div>
+      </main>
+    </div>
+
+    <div id="dropOverlay">Déposez le PDF pour l'ouvrir</div>
+    <div id="toast" role="alert" hidden></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
