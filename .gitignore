@@ -1,0 +1,6 @@
+/target
+/tauri-version/node_modules
+/tauri-version/dist
+/tauri-version/public/pdfjs
+/tauri-version/src-tauri/target
+/tauri-version/src-tauri/gen
