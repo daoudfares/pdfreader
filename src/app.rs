@@ -14,7 +14,7 @@ use eframe::egui::{
 };
 
 use crate::associate;
-use crate::document::{Event, Job, KEEP_AROUND, Source, Worker};
+use crate::document::{Event, Job, KEEP_AROUND, NIGHT_PAPER, Source, Worker};
 use crate::links::{Link, Target};
 use crate::print;
 use crate::text::{PageText, fold_query, rotate_pos, rotate_rect, rotate_size, unrotate_pos};
@@ -61,7 +61,18 @@ pub struct App {
     notice: Option<(String, Instant)>,
     /// Whether PDF files are offered this program.
     associated: bool,
+    /// Dark interface, and pages light on dark.
+    night: bool,
     focus_search: bool,
+}
+
+/// Under which name the night mode is remembered between runs.
+const NIGHT_KEY: &str = "night";
+
+fn stored_night(storage: Option<&dyn eframe::Storage>) -> bool {
+    storage
+        .and_then(|storage| storage.get_string(NIGHT_KEY))
+        .is_some_and(|night| night == "true")
 }
 
 /// A document whose worker has not answered yet.
@@ -98,8 +109,8 @@ enum Goto {
 #[derive(Default)]
 struct PageSlot {
     texture: Option<PageTexture>,
-    /// Scale (as bits) and rotation of the render in progress.
-    pending: Option<(u32, u8)>,
+    /// Scale (as bits), rotation and night colours of the render in progress.
+    pending: Option<(u32, u8, bool)>,
     failed: bool,
 }
 
@@ -107,6 +118,7 @@ struct PageTexture {
     handle: TextureHandle,
     scale: f32,
     turns: u8,
+    night: bool,
 }
 
 #[derive(Default)]
@@ -202,6 +214,8 @@ struct Doc {
     drag_pointer: Option<Pos2>,
     /// Pages printed and pages to print, while the document is being printed.
     printing: Option<(usize, usize)>,
+    /// Pages are shown light on dark.
+    night: bool,
     worker_stopped: bool,
 }
 
@@ -259,8 +273,10 @@ impl App {
             error: None,
             notice: None,
             associated: associate::AVAILABLE && associate::is_registered(),
+            night: false,
             focus_search: false,
         };
+        app.set_night(stored_night(cc.storage), &cc.egui_ctx);
         if let Some(path) = file {
             app.open_path(path, &cc.egui_ctx);
         }
@@ -329,7 +345,33 @@ impl App {
         }
     }
 
+    /// Night mode: a dark interface whatever the system says, and pages
+    /// light on dark. Without it the interface follows the system.
+    fn set_night(&mut self, night: bool, ctx: &Context) {
+        self.night = night;
+        ctx.set_theme(if night {
+            egui::ThemePreference::Dark
+        } else {
+            egui::ThemePreference::System
+        });
+        if let Some(doc) = &mut self.doc {
+            doc.set_night(night);
+        }
+    }
+
     fn options_menu(&mut self, ui: &mut Ui) {
+        let mut night = self.night;
+        if ui
+            .checkbox(&mut night, "Mode nuit")
+            .on_hover_text("Interface sombre et pages en clair sur fond foncé")
+            .changed()
+        {
+            self.set_night(night, ui.ctx());
+        }
+        if !associate::AVAILABLE {
+            return;
+        }
+        ui.separator();
         if !self.associated {
             if ui.button("Associer les fichiers PDF à ce lecteur").clicked() {
                 self.associate();
@@ -358,7 +400,9 @@ impl App {
             Event::Loaded { page_sizes } => {
                 let title = format!("{} – Lecteur PDF", loading.name);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-                self.doc = Some(Doc::new(loading.worker, page_sizes, loading.name));
+                let mut doc = Doc::new(loading.worker, page_sizes, loading.name);
+                doc.night = self.night;
+                self.doc = Some(doc);
             }
             Event::PasswordNeeded { data } => {
                 self.password = Some(PasswordPrompt {
@@ -463,9 +507,7 @@ impl App {
             {
                 self.pick_file(ui.ctx(), frame);
             }
-            if associate::AVAILABLE {
-                ui.menu_button("Options", |ui| self.options_menu(ui));
-            }
+            ui.menu_button("Options", |ui| self.options_menu(ui));
             ui.separator();
 
             let focus_search = std::mem::take(&mut self.focus_search);
@@ -574,6 +616,10 @@ fn toast(ctx: &Context, (message, since): &(String, Instant), shown_for: Duratio
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(NIGHT_KEY, self.night.to_string());
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_loading(&ctx);
@@ -660,6 +706,7 @@ impl Doc {
             selection: None,
             drag_pointer: None,
             printing: None,
+            night: false,
             worker_stopped: false,
         }
     }
@@ -674,11 +721,13 @@ impl Doc {
                     index,
                     scale,
                     turns,
+                    night,
                     image,
                 }) => {
-                    let wanted = turns == self.turns && self.near_visible(index);
+                    let wanted =
+                        turns == self.turns && night == self.night && self.near_visible(index);
                     let slot = &mut self.pages[index];
-                    if slot.pending == Some((scale.to_bits(), turns)) {
+                    if slot.pending == Some((scale.to_bits(), turns, night)) {
                         slot.pending = None;
                     }
                     if wanted {
@@ -688,6 +737,7 @@ impl Doc {
                             handle,
                             scale,
                             turns,
+                            night,
                         });
                         slot.failed = false;
                     }
@@ -696,16 +746,23 @@ impl Doc {
                     index,
                     scale,
                     turns,
+                    night,
                     failed,
                 }) => {
                     let slot = &mut self.pages[index];
-                    if slot.pending == Some((scale.to_bits(), turns)) {
+                    if slot.pending == Some((scale.to_bits(), turns, night)) {
                         slot.pending = None;
                         slot.failed = failed;
                     }
                 }
-                Ok(Event::Thumbnail { index, image }) => {
-                    if let Some(image) = image {
+                Ok(Event::Thumbnail {
+                    index,
+                    night,
+                    image,
+                }) => {
+                    // One asked for before the colours changed is not kept:
+                    // it has been asked for again since.
+                    if let Some(image) = image.filter(|_| night == self.night) {
                         let name = format!("thumbnail-{index}");
                         self.thumbnails[index].texture =
                             Some(ctx.load_texture(name, image, TextureOptions::LINEAR));
@@ -733,6 +790,30 @@ impl Doc {
                     return problem;
                 }
             }
+        }
+    }
+
+    /// Changes the colours of the pages. Those on screen stay as they are
+    /// until they have been drawn again.
+    fn set_night(&mut self, night: bool) {
+        if self.night == night {
+            return;
+        }
+        self.night = night;
+        // Renders asked for in the other colours are no longer wanted.
+        self.generation += 1;
+        self.worker.view.generation.store(self.generation, Ordering::Relaxed);
+        for slot in &mut self.thumbnails {
+            *slot = ThumbSlot::default();
+        }
+    }
+
+    /// The colour of a page before anything is drawn on it.
+    fn paper(&self) -> Color32 {
+        if self.night {
+            Color32::from_gray(NIGHT_PAPER)
+        } else {
+            Color32::WHITE
         }
     }
 
@@ -1046,7 +1127,7 @@ impl Doc {
                     size * fit,
                 );
                 let painter = ui.painter();
-                painter.rect_filled(image, 0.0, Color32::WHITE);
+                painter.rect_filled(image, 0.0, self.paper());
 
                 let slot = &mut self.thumbnails[index];
                 if let Some(texture) = &slot.texture {
@@ -1056,6 +1137,7 @@ impl Doc {
                     self.worker.request(Job::Thumbnail {
                         index,
                         scale: fit * pixels_per_point,
+                        night: self.night,
                     });
                 }
 
@@ -1278,7 +1360,7 @@ impl Doc {
         let size = self.page_sizes[index];
         let turns = self.turns;
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0.0, Color32::WHITE);
+        painter.rect_filled(rect, 0.0, self.paper());
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
         painter.rect_stroke(rect, 0.0, border, StrokeKind::Outside);
 
@@ -1287,14 +1369,16 @@ impl Doc {
         let wanted = (scale * ui.ctx().pixels_per_point())
             .min((MAX_PAGE_PIXELS / (size.x * size.y)).sqrt())
             .min(max_side.min(u16::MAX as f32) / size.x.max(size.y));
-        let wanted_key = (wanted.to_bits(), turns);
+        let night = self.night;
+        let wanted_key = (wanted.to_bits(), turns, night);
 
         let slot = &mut self.pages[index];
         let mut up_to_date = false;
         if let Some(texture) = slot.texture.as_ref().filter(|texture| texture.turns == turns) {
-            // A render at another zoom is stretched until the new one is ready.
+            // A render at another zoom, or in the other colours, is shown
+            // until the new one is ready.
             painter.image(texture.handle.id(), rect, FULL_UV, Color32::WHITE);
-            up_to_date = texture.scale == wanted;
+            up_to_date = texture.scale == wanted && texture.night == night;
         } else {
             let message = if slot.failed {
                 "Cette page n'a pas pu être affichée."
@@ -1315,6 +1399,7 @@ impl Doc {
                 index,
                 scale: wanted,
                 turns,
+                night,
                 generation: self.generation,
             });
         }
@@ -1920,6 +2005,7 @@ mod tests {
                 &InterpreterSettings::default(),
                 1.0,
                 0,
+                false,
             );
             let [width, height] = image.resolution();
             let ink = |rows: Range<usize>| {
@@ -1977,6 +2063,130 @@ mod tests {
         harness.get_by_label("Choisir comme lecteur par défaut…");
         harness.get_by_label("Ne plus associer les fichiers PDF");
         assert!(harness.query_by_label("Associer les fichiers PDF à ce lecteur").is_none());
+    }
+
+    #[test]
+    fn switches_to_night_mode_and_back() {
+        let mut harness = open_sample("night.pdf");
+        assert!(!harness.state().night);
+        assert!(!doc(harness.state()).pages[0].texture.as_ref().unwrap().night);
+
+        let toggle = |harness: &mut Harness<'_, App>| {
+            harness.get_by_label("Options").click();
+            harness.step();
+            harness.step();
+            harness.get_by_label("Mode nuit").click();
+            harness.step();
+        };
+        toggle(&mut harness);
+        wait(&mut harness, "the page in night colours", |app| {
+            app.night
+                && doc(app).pages[0]
+                    .texture
+                    .as_ref()
+                    .is_some_and(|texture| texture.night)
+        });
+        assert_eq!(harness.ctx.theme(), egui::Theme::Dark);
+        assert_eq!(doc(harness.state()).paper(), Color32::from_gray(NIGHT_PAPER));
+
+        // A document opened at night is shown that way from the start.
+        let other = temp_file("night-other.pdf", &sample_pdf());
+        let ctx = harness.ctx.clone();
+        harness.state_mut().open_path(other, &ctx);
+        wait(&mut harness, "the other document", |app| {
+            app.loading.is_none()
+                && doc(app).pages[0]
+                    .texture
+                    .as_ref()
+                    .is_some_and(|texture| texture.night)
+        });
+
+        toggle(&mut harness);
+        wait(&mut harness, "the page in day colours", |app| {
+            !app.night
+                && doc(app).pages[0]
+                    .texture
+                    .as_ref()
+                    .is_some_and(|texture| !texture.night)
+        });
+        assert_eq!(doc(harness.state()).paper(), Color32::WHITE);
+    }
+
+    #[test]
+    fn draws_a_page_light_on_dark_at_night() {
+        use hayro::RenderCache;
+        use hayro::hayro_interpret::InterpreterSettings;
+        use hayro::hayro_syntax::Pdf;
+
+        let Ok(pdf) = Pdf::new(Arc::new(sample_pdf())) else {
+            panic!("the sample opens");
+        };
+        let draw = |night: bool| {
+            crate::document::render(
+                &pdf.pages()[0],
+                &RenderCache::new(),
+                &InterpreterSettings::default(),
+                1.0,
+                0,
+                night,
+            )
+        };
+        let (day, night) = (draw(false), draw(true));
+        let [width, height] = day.resolution();
+        assert_eq!(night.resolution(), [width, height]);
+        // Paper, far from the two lines of text.
+        let paper = 4 * (width * (height / 2) + width / 2);
+        assert_eq!(day.as_raw()[paper..paper + 3], [255; 3]);
+        assert_eq!(night.as_raw()[paper..paper + 3], [NIGHT_PAPER; 3]);
+        // The darkest pixel of the day, ink, is the lightest of the night.
+        let (index, darkest) = day
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, pixel)| pixel[0])
+            .unwrap();
+        assert!(darkest[0] < 20, "{darkest:?}");
+        let lightest = night.as_raw().as_chunks::<4>().0.iter().map(|pixel| pixel[0]).max();
+        assert_eq!(Some(night.as_raw()[4 * index]), lightest);
+        assert!(lightest.unwrap() > 210, "{lightest:?}");
+    }
+
+    #[derive(Default)]
+    struct MemoryStorage(std::collections::HashMap<String, String>);
+
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn remembers_night_mode() {
+        let mut harness = start(None);
+        let mut storage = MemoryStorage::default();
+        assert!(!stored_night(None));
+        assert!(!stored_night(Some(&storage)));
+
+        let ctx = harness.ctx.clone();
+        harness.state_mut().set_night(true, &ctx);
+        eframe::App::save(harness.state_mut(), &mut storage);
+        assert!(stored_night(Some(&storage)));
+
+        harness.state_mut().set_night(false, &ctx);
+        eframe::App::save(harness.state_mut(), &mut storage);
+        assert!(!stored_night(Some(&storage)));
     }
 
     #[test]

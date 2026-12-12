@@ -25,6 +25,11 @@ use crate::text::PageText;
 /// Pages this far outside the visible ones are still worth rendering.
 pub const KEEP_AROUND: usize = 3;
 
+/// Paper and ink of the night mode: not quite black, not quite white, which
+/// tire the eyes in the dark.
+pub const NIGHT_PAPER: u8 = 28;
+const NIGHT_INK: u8 = 232;
+
 pub enum Source {
     File(PathBuf),
     /// Content already read, for a second try with a password.
@@ -38,11 +43,14 @@ pub enum Job {
         scale: f32,
         /// Quarter turns clockwise.
         turns: u8,
+        /// Light on dark instead of dark on light.
+        night: bool,
         generation: u64,
     },
     Thumbnail {
         index: usize,
         scale: f32,
+        night: bool,
     },
     Text {
         index: usize,
@@ -62,6 +70,7 @@ pub enum Event {
         index: usize,
         scale: f32,
         turns: u8,
+        night: bool,
         image: ColorImage,
     },
     /// The page was no longer wanted when its turn came, or it could not be
@@ -70,9 +79,14 @@ pub enum Event {
         index: usize,
         scale: f32,
         turns: u8,
+        night: bool,
         failed: bool,
     },
-    Thumbnail { index: usize, image: Option<ColorImage> },
+    Thumbnail {
+        index: usize,
+        night: bool,
+        image: Option<ColorImage>,
+    },
     /// What a page says and where it leads: the answer to [`Job::Text`].
     Text {
         index: usize,
@@ -236,6 +250,7 @@ fn run(
                 index,
                 scale,
                 turns,
+                night,
                 generation,
             } => {
                 let Some(page) = pages.get(index) else { continue };
@@ -244,28 +259,40 @@ fn run(
                 let wanted = generation == view.generation.load(Ordering::Relaxed)
                     && index + KEEP_AROUND >= first
                     && index <= last + KEEP_AROUND;
-                let image = wanted
-                    .then(|| guarded(&mut cache, |cache| render(page, cache, &settings, scale, turns)));
+                let image = wanted.then(|| {
+                    guarded(&mut cache, |cache| {
+                        render(page, cache, &settings, scale, turns, night)
+                    })
+                });
                 match image {
                     Some(Some(image)) => Event::Page {
                         index,
                         scale,
                         turns,
+                        night,
                         image,
                     },
                     other => Event::PageSkipped {
                         index,
                         scale,
                         turns,
+                        night,
                         failed: other.is_some(),
                     },
                 }
             }
-            Job::Thumbnail { index, scale } => {
+            Job::Thumbnail {
+                index,
+                scale,
+                night,
+            } => {
                 let Some(page) = pages.get(index) else { continue };
                 Event::Thumbnail {
                     index,
-                    image: guarded(&mut cache, |cache| render(page, cache, &settings, scale, 0)),
+                    night,
+                    image: guarded(&mut cache, |cache| {
+                        render(page, cache, &settings, scale, 0, night)
+                    }),
                 }
             }
             Job::Text { index } => {
@@ -310,8 +337,9 @@ fn print_next<'a>(
     let unreadable = || format!("la page {} n'a pas pu être dessinée.", index + 1);
     let page = pages.get(index).ok_or_else(unreadable)?;
     let placement = run.placement(page.render_dimensions());
+    // Paper is white: a page is never printed in its night colours.
     let image = guarded(cache, |cache| {
-        render(page, cache, settings, placement.scale, placement.turns)
+        render(page, cache, settings, placement.scale, placement.turns, false)
     })
     .ok_or_else(unreadable)?;
     run.print(&image, &placement)
@@ -337,6 +365,7 @@ pub(crate) fn render<'a>(
     settings: &InterpreterSettings,
     scale: f32,
     turns: u8,
+    night: bool,
 ) -> ColorImage {
     let (width, height) = page.render_dimensions();
     let (width, height) = (width as f64, height as f64);
@@ -372,10 +401,33 @@ pub(crate) fn render<'a>(
             ..Default::default()
         },
     );
-    ColorImage::from_rgba_premultiplied(
-        [pixel_width as usize, pixel_height as usize],
-        pixmap.data_as_u8_slice(),
-    )
+    let size = [pixel_width as usize, pixel_height as usize];
+    if night {
+        let mut pixels = pixmap.data_as_u8_slice().to_vec();
+        to_night(&mut pixels);
+        ColorImage::from_rgba_premultiplied(size, &pixels)
+    } else {
+        ColorImage::from_rgba_premultiplied(size, pixmap.data_as_u8_slice())
+    }
+}
+
+/// Turns opaque pixels (red, green, blue, alpha) into their night colours:
+/// what was light becomes dark and what was dark light, and a colour keeps
+/// its hue, so that a red title stays red and a picture is not a negative.
+fn to_night(pixels: &mut [u8]) {
+    let range = (NIGHT_INK - NIGHT_PAPER) as i32;
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let [red, green, blue, _] = *pixel;
+        let lightest = red.max(green).max(blue) as i32;
+        let darkest = red.min(green).min(blue) as i32;
+        // Lightness is mirrored: the three channels move by the same amount,
+        // which leaves them between 0 and 255.
+        let shift = 255 - lightest - darkest;
+        for channel in &mut pixel[..3] {
+            let mirrored = *channel as i32 + shift;
+            *channel = (NIGHT_PAPER as i32 + mirrored * range / 255) as u8;
+        }
+    }
 }
 
 /// Jobs waiting for the worker. Pages come first, the most recently asked
@@ -407,5 +459,32 @@ impl Queue {
 
     fn is_empty(&self) -> bool {
         self.pages.is_empty() && self.texts.is_empty() && self.thumbnails.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn night_swaps_light_and_dark_and_keeps_hues() {
+        let mut pixels = [
+            255, 255, 255, 255, // paper
+            0, 0, 0, 255, // ink
+            200, 0, 0, 255, // a red title
+            230, 240, 255, 255, // a pale blue box
+        ];
+        to_night(&mut pixels);
+        let pixel = |index: usize| &pixels[4 * index..4 * index + 3];
+        assert_eq!(pixel(0), [NIGHT_PAPER; 3]);
+        assert_eq!(pixel(1), [NIGHT_INK; 3]);
+        // Still red, and lighter than the paper around it.
+        let [red, green, blue] = *pixel(2) else { unreachable!() };
+        assert!(red > 150 && green == blue && green < 90, "{:?}", pixel(2));
+        // Still bluish, now dark.
+        let [red, green, blue] = *pixel(3) else { unreachable!() };
+        assert!(blue > green && green > red && blue < 80, "{:?}", pixel(3));
+        // Opacity is not touched.
+        assert!(pixels.iter().skip(3).step_by(4).all(|alpha| *alpha == 255));
     }
 }

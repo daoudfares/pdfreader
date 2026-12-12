@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = "0.38.0"
+# "persistence": the window and the night mode are remembered between runs.
+eframe = { version = "0.38.0", features = ["persistence"] }
 hayro = "0.10.0"
 rfd = "0.18.0"
 
