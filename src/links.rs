@@ -1,5 +1,5 @@
-//! Links of a page: the areas that lead to a web address or to another place
-//! in the document.
+//! Where a document leads: the links of a page, areas that open a web address
+//! or another place in the document, and its table of contents.
 
 use std::collections::HashMap;
 
@@ -9,8 +9,12 @@ use hayro::hayro_syntax::object::{self, Array, Dict, MaybeRef, Name, Object, Obj
 use hayro::hayro_syntax::page::{Page, Pages};
 use hayro::kurbo;
 
-/// Named destinations are looked up in a tree: deeper than this, it is broken.
+/// Named destinations and the table of contents are trees: deeper than
+/// this, they are broken.
 const MAX_TREE_DEPTH: usize = 32;
+/// A table of contents is not read past this many entries: one that loops
+/// back on itself would never end.
+const MAX_OUTLINE_ENTRIES: usize = 5000;
 
 pub struct Link {
     /// In points, in the unrotated page with the origin at its top left.
@@ -27,6 +31,14 @@ pub enum Target {
         /// [`Link::rect`], when the link names one.
         at: Option<Pos2>,
     },
+}
+
+/// An entry of the table of contents.
+pub struct OutlineEntry {
+    pub title: String,
+    /// Where it leads, when that is a place this program can go to.
+    pub target: Option<Target>,
+    pub children: Vec<OutlineEntry>,
 }
 
 /// What is needed from the document to tell where its links lead.
@@ -77,6 +89,47 @@ impl<'a> LinkReader<'a> {
             .collect()
     }
 
+    /// The table of contents, empty when the document has none.
+    pub fn outline(&self) -> Vec<OutlineEntry> {
+        let root = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.get::<Dict<'a>>(b"Outlines"));
+        let mut left = MAX_OUTLINE_ENTRIES;
+        match root {
+            Some(root) => self.outline_under(&root, 0, &mut left),
+            None => Vec::new(),
+        }
+    }
+
+    /// The entries listed under `parent`. `left` is how many more may be
+    /// read in the whole table.
+    fn outline_under(&self, parent: &Dict<'a>, depth: usize, left: &mut usize) -> Vec<OutlineEntry> {
+        let mut entries = Vec::new();
+        if depth > MAX_TREE_DEPTH {
+            return entries;
+        }
+        let mut next = parent.get::<Dict<'a>>(b"First");
+        while let Some(entry) = next
+            && *left > 0
+        {
+            *left -= 1;
+            let title = entry
+                .get::<object::String<'a>>(b"Title")
+                .map(|title| text_string(title.as_bytes()))
+                .unwrap_or_default();
+            entries.push(OutlineEntry {
+                title,
+                // An entry says where it leads the way a link does.
+                target: self.target(&entry),
+                children: self.outline_under(&entry, depth + 1, left),
+            });
+            next = entry.get::<Dict<'a>>(b"Next");
+        }
+        entries
+    }
+
+    /// Where a link, or an entry of the table of contents, leads.
     fn target(&self, annotation: &Dict<'a>) -> Option<Target> {
         let Some(action) = annotation.get::<Dict<'a>>(b"A") else {
             return self.destination(annotation.get(b"Dest")?);
@@ -185,6 +238,42 @@ fn find_in_tree<'a>(node: &Dict<'a>, key: &[u8], depth: usize) -> Option<Object<
     })
 }
 
+/// Text meant to be read, such as a title, as PDF stores it: UTF-16 or UTF-8
+/// when it starts with their mark, else one byte per character.
+fn text_string(bytes: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| unit(*pair)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    let text = match bytes {
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => bytes.iter().map(|byte| pdf_doc_char(*byte)).collect(),
+    };
+    // Line breaks and the like have no place in a title.
+    let text: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    text.trim().to_owned()
+}
+
+/// A character of the one-byte encoding of PDF text: Latin-1, except for two
+/// ranges that hold accents and typographic signs.
+fn pdf_doc_char(byte: u8) -> char {
+    const ACCENTS: [char; 8] = ['˘', 'ˇ', 'ˆ', '˙', '˝', '˛', '˚', '˜'];
+    const SIGNS: [char; 33] = [
+        '•', '†', '‡', '…', '—', '–', 'ƒ', '⁄', '‹', '›', '−', '‰', '„', '“', '”', '‘', '’', '‚',
+        '™', 'ﬁ', 'ﬂ', 'Ł', 'Œ', 'Š', 'Ÿ', 'Ž', 'ı', 'ł', 'œ', 'š', 'ž', '\u{fffd}', '€',
+    ];
+    match byte {
+        0x18..=0x1F => ACCENTS[(byte - 0x18) as usize],
+        0x80..=0xA0 => SIGNS[(byte - 0x80) as usize],
+        _ => byte as char,
+    }
+}
+
 /// A document can name any address: only those that open a web page or start
 /// a message are followed, never a file or a program of this computer.
 fn opens_safely(address: &str) -> bool {
@@ -197,6 +286,18 @@ fn opens_safely(address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titles_are_read_in_every_encoding() {
+        assert_eq!(text_string(b"R\xe9sum\xe9 \x85 \x9cuvre \xa0"), "Résumé – œuvre €");
+        assert_eq!(text_string(b"\xfe\xff\x00\xc9\x00t\x00\xe9"), "Été");
+        assert_eq!(text_string(b"\xff\xfe\xc9\x00t\x00\xe9\x00"), "Été");
+        assert_eq!(text_string("\u{feff}Été 日本".as_bytes()), "Été 日本");
+        // An astral character, as a pair of UTF-16 units.
+        assert_eq!(text_string(b"\xfe\xff\xd8\x3d\xdc\xd6"), "📖");
+        assert_eq!(text_string(b"  Deux\r\nlignes "), "Deux  lignes");
+        assert_eq!(text_string(b""), "");
+    }
 
     #[test]
     fn only_web_and_mail_addresses_are_followed() {

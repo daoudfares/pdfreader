@@ -15,7 +15,7 @@ use eframe::egui::{
 
 use crate::associate;
 use crate::document::{Event, Job, KEEP_AROUND, NIGHT_PAPER, Source, Worker};
-use crate::links::{Link, Target};
+use crate::links::{Link, OutlineEntry, Target};
 use crate::print;
 use crate::text::{PageText, fold_query, rotate_pos, rotate_rect, rotate_size, unrotate_pos};
 
@@ -39,6 +39,16 @@ const THUMB_WIDTH: f32 = 120.0;
 const THUMB_HEIGHT: f32 = 170.0;
 const THUMB_ROW: f32 = THUMB_HEIGHT + 26.0;
 const THUMBS_KEPT_AROUND: usize = 30;
+
+const OUTLINE_WIDTH: f32 = 260.0;
+/// Width the search needs at the least: its two buttons, its count and a
+/// field narrowed to `SEARCH_FIELD.min`.
+const SEARCH_ROOM: f32 = 400.0;
+/// The search field takes what the row leaves it, within these widths.
+const SEARCH_FIELD: egui::Rangef = egui::Rangef {
+    min: 110.0,
+    max: 190.0,
+};
 
 const ERROR_SHOWN_FOR: Duration = Duration::from_secs(6);
 const NOTICE_SHOWN_FOR: Duration = Duration::from_secs(12);
@@ -205,6 +215,10 @@ struct Doc {
     page_input: String,
 
     show_thumbnails: bool,
+    /// Table of contents of the document, and whether it is shown: it
+    /// takes the place of the thumbnails.
+    outline: Vec<OutlineEntry>,
+    show_outline: bool,
     thumbs_visible: Range<usize>,
     thumbs_follow: bool,
 
@@ -397,11 +411,15 @@ impl App {
         };
         let Some(loading) = self.loading.take() else { return };
         match event {
-            Event::Loaded { page_sizes } => {
+            Event::Loaded {
+                page_sizes,
+                outline,
+            } => {
                 let title = format!("{} – Lecteur PDF", loading.name);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                 let mut doc = Doc::new(loading.worker, page_sizes, loading.name);
                 doc.night = self.night;
+                doc.outline = outline;
                 self.doc = Some(doc);
             }
             Event::PasswordNeeded { data } => {
@@ -490,16 +508,31 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(self.doc.is_some(), |ui| {
-                let mut shown = self.doc.as_ref().is_some_and(|doc| doc.show_thumbnails);
-                if ui.toggle_value(&mut shown, "Miniatures").changed()
-                    && let Some(doc) = &mut self.doc
-                {
-                    doc.show_thumbnails = shown;
-                    doc.thumbs_follow = true;
-                }
-            });
+        // Wrapped: in a narrow window the bar takes several rows instead of
+        // losing its right end. Every control is placed on its own for that,
+        // not in groups.
+        ui.horizontal_wrapped(|ui| {
+            let shown = self.doc.as_ref().is_some_and(|doc| doc.show_thumbnails);
+            let thumbnails = egui::Button::selectable(shown, "Miniatures");
+            if ui.add_enabled(self.doc.is_some(), thumbnails).clicked()
+                && let Some(doc) = &mut self.doc
+            {
+                doc.show_thumbnails = !shown;
+                doc.show_outline &= shown;
+                doc.thumbs_follow = true;
+            }
+            let has_outline = self.doc.as_ref().is_some_and(|doc| !doc.outline.is_empty());
+            let shown = self.doc.as_ref().is_some_and(|doc| doc.show_outline);
+            if ui
+                .add_enabled(has_outline, egui::Button::selectable(shown, "Sommaire"))
+                .on_hover_text("Table des matières du document")
+                .on_disabled_hover_text("Ce document n'a pas de table des matières")
+                .clicked()
+                && let Some(doc) = &mut self.doc
+            {
+                doc.show_outline = !shown;
+                doc.show_thumbnails &= shown;
+            }
             if ui
                 .button(RichText::new("Ouvrir").strong())
                 .on_hover_text("Ouvrir un PDF (Ctrl+O)")
@@ -511,24 +544,26 @@ impl App {
             ui.separator();
 
             let focus_search = std::mem::take(&mut self.focus_search);
-            ui.add_enabled_ui(self.doc.is_some(), |ui| match &mut self.doc {
+            match &mut self.doc {
                 Some(doc) => doc.toolbar(ui, focus_search),
                 None => {
                     // Same controls, greyed out, so the bar does not jump
                     // when a document opens.
-                    let _ = ui.button("<");
-                    ui.label("– / –");
-                    let _ = ui.button(">");
-                    ui.separator();
-                    let _ = ui.button("−");
-                    let _ = ui.button("Automatique");
-                    let _ = ui.button("+");
-                    let _ = ui.button("Pivoter");
+                    let mut greyed = |text: &str| {
+                        ui.add_enabled(false, egui::Button::new(text));
+                    };
+                    greyed("<");
+                    greyed("– / –");
+                    greyed(">");
+                    greyed("−");
+                    greyed("Automatique");
+                    greyed("+");
+                    greyed("Pivoter");
                     if print::AVAILABLE {
-                        let _ = ui.button("Imprimer");
+                        greyed("Imprimer");
                     }
                 }
-            });
+            }
         });
     }
 
@@ -643,6 +678,11 @@ impl eframe::App for App {
                         .resizable(false)
                         .exact_size(THUMB_WIDTH + 36.0)
                         .show(ui, |ui| doc.thumbnail_list(ui));
+                } else if doc.show_outline {
+                    Panel::left("outline")
+                        .default_size(OUTLINE_WIDTH)
+                        .size_range(160.0..=480.0)
+                        .show(ui, |ui| doc.outline_list(ui));
                 }
                 // Darker than the pages, so that their edges show.
                 let background = if ui.visuals().dark_mode {
@@ -700,6 +740,8 @@ impl Doc {
             current_page: 0,
             page_input: "1".into(),
             show_thumbnails: false,
+            outline: Vec::new(),
+            show_outline: false,
             thumbs_visible: 0..0,
             thumbs_follow: false,
             search: Search::default(),
@@ -1058,7 +1100,13 @@ impl Doc {
         }
 
         // Search, at the right end of the bar: laid out from right to left.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // On a row of its own when the rest leaves it no room.
+        // What is left of the row: `available_width` would be that of a new one.
+        if ui.available_size_before_wrap().x < SEARCH_ROOM {
+            ui.end_row();
+        }
+        let room = vec2(ui.available_size_before_wrap().x, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(room, Layout::right_to_left(Align::Center), |ui| {
             let matched = self.search.current.is_some();
             if ui
                 .add_enabled(matched, egui::Button::new("Suivant"))
@@ -1076,9 +1124,10 @@ impl Doc {
             }
             ui.label(self.search_status());
 
+            let width = SEARCH_FIELD.clamp(ui.available_width() - ui.spacing().item_spacing.x);
             let field = ui.add(
                 TextEdit::singleline(&mut self.search.query)
-                    .desired_width(190.0)
+                    .desired_width(width)
                     .hint_text("Rechercher…"),
             );
             if focus_search {
@@ -1180,6 +1229,23 @@ impl Doc {
         }
         if let Some(index) = clicked {
             self.go_to_page(index);
+        }
+    }
+
+    // ------------------------------------------------------------ Outline
+
+    fn outline_list(&mut self, ui: &mut Ui) {
+        let mut chosen = None;
+        ScrollArea::vertical()
+            .id_salt("outline")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                // Long titles are cut, and shown whole when pointed at.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                outline_entries(ui, &self.outline, Id::unique("outline"), true, &mut chosen);
+            });
+        if let Some(target) = chosen {
+            self.follow(&target, ui.ctx());
         }
     }
 
@@ -1491,6 +1557,43 @@ impl Doc {
     }
 }
 
+/// Draws one level of the table of contents, the first one unfolded. The
+/// target of the entry clicked, if one is, goes to `chosen`.
+fn outline_entries(
+    ui: &mut Ui,
+    entries: &[OutlineEntry],
+    id: Id,
+    first_level: bool,
+    chosen: &mut Option<Target>,
+) {
+    for (index, entry) in entries.iter().enumerate() {
+        let id = id.with(index);
+        let title = |ui: &mut Ui, chosen: &mut Option<Target>| {
+            let title = if entry.title.is_empty() {
+                "(sans titre)"
+            } else {
+                &entry.title
+            };
+            if ui.selectable_label(false, title).on_hover_text(title).clicked()
+                && let Some(target) = &entry.target
+            {
+                *chosen = Some(target.clone());
+            }
+        };
+        if entry.children.is_empty() {
+            ui.horizontal(|ui| {
+                // In line with the titles that have an arrow before them.
+                ui.add_space(ui.spacing().indent);
+                title(ui, chosen);
+            });
+        } else {
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, first_level)
+                .show_header(ui, |ui| title(ui, chosen))
+                .body(|ui| outline_entries(ui, &entry.children, id, false, chosen));
+        }
+    }
+}
+
 const FULL_UV: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
 /// Gives a name to a control that shows no text of its own.
@@ -1501,13 +1604,15 @@ fn name_for_screen_readers(ui: &Ui, id: Id, name: &str) {
 #[cfg(test)]
 mod tests {
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
 
     /// Twelve pages; "pomme" appears on pages 2, 5 and 9. Page 1 has four
     /// links: to a web address, to the middle of page 7, to page 9 by the
-    /// name "chapitre", and to a program.
+    /// name "chapitre", and to a program. The table of contents has
+    /// "Introduction" (page 1), under it "Été" (middle of page 7), then
+    /// "Résumé" (page 9).
     fn sample_pdf() -> Vec<u8> {
         let font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
         let mut objects = vec![String::new(), String::new(), font.to_owned()];
@@ -1544,9 +1649,29 @@ mod tests {
             ));
             kids.push(format!("{} 0 R", objects.len()));
         }
-        objects[0] = "<< /Type /Catalog /Pages 2 0 R \
-                      /Names << /Dests << /Names [(chapitre) [21 0 R /Fit]] >> >> >>"
-            .to_owned();
+        // Titles in the three ways PDF writes text: plain, UTF-16, and one
+        // byte per character with an accent written as an octal code.
+        let contents = objects.len() + 1;
+        let (introduction, summer, summary) = (contents + 1, contents + 2, contents + 3);
+        objects.push(format!(
+            "<< /Type /Outlines /First {introduction} 0 R /Last {summary} 0 R /Count 2 >>"
+        ));
+        objects.push(format!(
+            "<< /Title (Introduction) /Parent {contents} 0 R /Next {summary} 0 R \
+             /First {summer} 0 R /Last {summer} 0 R /Count 1 /Dest [5 0 R /Fit] >>"
+        ));
+        objects.push(format!(
+            "<< /Title <FEFF00C9007400E9> /Parent {introduction} 0 R \
+             /Dest [17 0 R /XYZ 0 400 null] >>"
+        ));
+        objects.push(format!(
+            "<< /Title (R\\351sum\\351) /Parent {contents} 0 R /Prev {introduction} 0 R \
+             /A << /S /GoTo /D (chapitre) >> >>"
+        ));
+        objects[0] = format!(
+            "<< /Type /Catalog /Pages 2 0 R /Outlines {contents} 0 R \
+             /Names << /Dests << /Names [(chapitre) [21 0 R /Fit]] >> >> >>"
+        );
         objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len());
 
         let mut out = String::from("%PDF-1.4\n");
@@ -2170,6 +2295,100 @@ mod tests {
         }
 
         fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn shows_the_table_of_contents() {
+        let mut harness = open_sample("outline.pdf");
+        let outline = &doc(harness.state()).outline;
+        let titles: Vec<_> = outline.iter().map(|entry| entry.title.as_str()).collect();
+        assert_eq!(titles, ["Introduction", "Résumé"]);
+        assert_eq!(outline[0].target, Some(Target::Page { index: 0, at: None }));
+        assert_eq!(outline[0].children.len(), 1);
+        assert_eq!(outline[0].children[0].title, "Été");
+        assert_eq!(outline[1].target, Some(Target::Page { index: 8, at: None }));
+
+        harness.get_by_label("Sommaire").click();
+        harness.step();
+        harness.step();
+        save(&mut harness, "outline.png");
+        // The first level is unfolded.
+        harness.get_by_label("Été").click();
+        wait(&mut harness, "page 7", |app| doc(app).current_page == 6);
+        harness.get_by_label("Résumé").click();
+        wait(&mut harness, "page 9", |app| doc(app).current_page == 8);
+        harness.get_by_label("Introduction").click();
+        wait(&mut harness, "page 1", |app| doc(app).current_page == 0);
+
+        // It takes the place of the thumbnails, and gives it back.
+        harness.get_by_label("Miniatures").click();
+        harness.step();
+        assert!(!doc(harness.state()).show_outline && doc(harness.state()).show_thumbnails);
+        harness.get_by_label("Sommaire").click();
+        harness.step();
+        assert!(doc(harness.state()).show_outline && !doc(harness.state()).show_thumbnails);
+    }
+
+    #[test]
+    fn has_no_table_of_contents_to_show_without_one() {
+        // The protected sample has none.
+        let protected = include_bytes!("../testdata/protected.pdf");
+        let mut harness = start(Some(temp_file("no-outline.pdf", protected)));
+        wait(&mut harness, "the password prompt", |app| app.password.is_some());
+        harness.step();
+        harness.step();
+        harness.event(egui::Event::Text("secret".into()));
+        harness.step();
+        harness.key_press(Key::Enter);
+        wait(&mut harness, "the document", |app| app.doc.is_some());
+        assert!(doc(harness.state()).outline.is_empty());
+        harness.step();
+        assert!(harness.get_by_label("Sommaire").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn keeps_every_control_in_a_narrow_window() {
+        let mut harness = open_sample("narrow.pdf");
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::F);
+        harness.step();
+        harness.event(egui::Event::Text("pomme".into()));
+        wait(&mut harness, "the matches", |app| doc(app).search_status() == "1 / 3");
+
+        let controls = [
+            "Miniatures", "Sommaire", "Ouvrir", "Options", "<", ">", "−", "+", "Pivoter",
+            "Imprimer", "1 / 3", "Précédent", "Suivant",
+        ];
+        for width in [1280.0, 1200.0, 900.0, 640.0] {
+            harness.set_size(vec2(width, 500.0));
+            harness.step();
+            harness.step();
+            let places: Vec<Rect> = controls
+                .iter()
+                .map(|label| {
+                    let place = harness.get_by_label(label).accesskit_node().bounding_box();
+                    let place = place.unwrap_or_else(|| panic!("{label} is drawn"));
+                    Rect::from_min_max(
+                        pos2(place.x0 as f32, place.y0 as f32),
+                        pos2(place.x1 as f32, place.y1 as f32),
+                    )
+                })
+                .collect();
+            for (index, place) in places.iter().enumerate() {
+                let label = controls[index];
+                assert!(
+                    place.left() >= 0.0 && place.right() <= width,
+                    "{label} is cut off at {width}: {place:?}"
+                );
+                for (other, taken) in places.iter().enumerate().skip(index + 1) {
+                    assert!(
+                        !place.shrink(0.5).intersects(*taken),
+                        "{label} and {} overlap at {width}",
+                        controls[other]
+                    );
+                }
+            }
+            save(&mut harness, &format!("narrow-{width}.png"));
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings, render_into};
 
-use crate::links::{Link, LinkReader};
+use crate::links::{Link, LinkReader, OutlineEntry};
 use crate::print;
 use crate::text::PageText;
 
@@ -62,8 +62,11 @@ pub enum Job {
 
 pub enum Event {
     /// The document is open. Sizes are in points, before any rotation by the
-    /// user.
-    Loaded { page_sizes: Vec<Vec2> },
+    /// user. `outline` is its table of contents, empty if it has none.
+    Loaded {
+        page_sizes: Vec<Vec2>,
+        outline: Vec<OutlineEntry>,
+    },
     PasswordNeeded { data: Arc<Vec<u8>> },
     LoadFailed(String),
     Page {
@@ -183,12 +186,13 @@ fn run(
             vec2(width, height)
         })
         .collect();
-    if !send(Event::Loaded { page_sizes }) {
+    let link_reader = LinkReader::new(pages);
+    let outline = catch_unwind(AssertUnwindSafe(|| link_reader.outline())).unwrap_or_default();
+    if !send(Event::Loaded { page_sizes, outline }) {
         return;
     }
 
     let settings = InterpreterSettings::default();
-    let link_reader = LinkReader::new(pages);
     let mut cache = RenderCache::new();
     let mut queue = Queue::default();
     let mut printing: Option<print::Run> = None;
