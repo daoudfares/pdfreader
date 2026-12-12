@@ -1,6 +1,6 @@
 # Lecteur PDF
 
-Un lecteur de PDF pour Windows et macOS, écrit entièrement en Rust : interface [egui](https://github.com/emilk/egui), moteur PDF [hayro](https://github.com/LaurenzV/hayro). Un seul fichier exécutable, sans installateur.
+Un lecteur de PDF pour Windows, macOS et Linux, écrit entièrement en Rust : interface [egui](https://github.com/emilk/egui), moteur PDF [hayro](https://github.com/LaurenzV/hayro). Un seul fichier exécutable, sans installateur.
 
 ## Installer
 
@@ -33,6 +33,18 @@ Le programme est `target/release/pdfreader`. Lancez-le depuis le Terminal, en lu
 ```
 
 Sur macOS, le code compile mais le programme n'a pas encore été essayé sur un Mac. Il n'y a ni impression, ni association des fichiers PDF : un PDF ne s'ouvre pas dans le lecteur depuis le Finder.
+
+### Linux
+
+Il faut aussi un compilateur C pour l'édition de liens : paquet `build-essential` sur Debian et Ubuntu, ou son équivalent.
+
+Le programme est `target/release/pdfreader`, à lancer comme sur macOS :
+
+```sh
+./target/release/pdfreader document.pdf
+```
+
+Sur Linux aussi, le code compile mais le programme n'a pas encore été essayé. Il n'y a ni impression, ni association des fichiers PDF. Le bouton **Ouvrir** passe par `xdg-desktop-portal`, présent sur GNOME et KDE ; sans lui, glissez le PDF dans la fenêtre ou donnez-le en argument.
 
 ## Utiliser
 
